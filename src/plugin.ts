@@ -34,7 +34,9 @@ export const TorPlugin: Plugin = async ({ project, client }) => {
   const { config, save } = loadConfig(project)
   const originalFetch = globalThis.fetch
 
-  installTorFetch(config)
+  // Keep the restore closure so the patched fetch is unwound when the
+  // plugin unloads instead of leaking for the whole process.
+  const restoreFetch = installTorFetch(config)
 
   const logMessage = `loaded (tor ${config.enabled ? 'enabled' : 'disabled'} via ${config.proxy})`
   if (client?.app?.log) {
@@ -58,6 +60,9 @@ export const TorPlugin: Plugin = async ({ project, client }) => {
     },
     'chat.message': createChatMessageHandler(config, save, commandOptions),
     'command.execute.before': createCommandExecuteBeforeHandler(config, save, commandOptions),
+    dispose: async () => {
+      restoreFetch()
+    },
   }
 }
 

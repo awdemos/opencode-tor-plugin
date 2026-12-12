@@ -1,4 +1,4 @@
-import { isProxyReachable, type TorConfig } from './config.js'
+import { isProxyReachable, parseProxyUrl, type TorConfig } from './config.js'
 import type { Part, TextPart, UserMessage } from '@opencode-ai/sdk'
 
 const IP_ECHO_URL = 'https://icanhazip.com'
@@ -72,6 +72,11 @@ async function executeTorCommand(
     }
     case 'proxy': {
       if (tokens[2]) {
+        // Validate before assigning: a malformed proxy would silently fall
+        // back to direct routing while reporting "enabled".
+        if (!parseProxyUrl(tokens[2])) {
+          return `[tor] invalid proxy URL: ${tokens[2]} (expected socks5://host:port or socks5h://host:port)`
+        }
         config.proxy = tokens[2]
         await save()
         return `[tor] proxy set to ${config.proxy}`

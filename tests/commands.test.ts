@@ -279,4 +279,33 @@ describe('createCommandExecuteBeforeHandler', () => {
 
     expect(logSpy.mock.calls.length).toBe(chatLogCount)
   })
+
+  it('rejects a malformed proxy URL without changing config', async () => {
+    const config = makeConfig()
+    const save = vi.fn()
+    const handler = createCommandExecuteBeforeHandler(config, save)
+    const output = { parts: [] as Part[] }
+
+    await handler({ command: 'tor', sessionID: 'sess-1', arguments: 'proxy not-a-url' }, output)
+
+    expect(config.proxy).toBe('socks5h://127.0.0.1:9050')
+    expect(save).not.toHaveBeenCalled()
+    expect((output.parts[0] as TextPart).text).toContain('invalid proxy URL')
+  })
+
+  it('accepts a valid socks5 proxy URL', async () => {
+    const config = makeConfig()
+    const save = vi.fn()
+    const handler = createCommandExecuteBeforeHandler(config, save)
+    const output = { parts: [] as Part[] }
+
+    await handler(
+      { command: 'tor', sessionID: 'sess-1', arguments: 'proxy socks5://10.0.0.1:1080' },
+      output,
+    )
+
+    expect(config.proxy).toBe('socks5://10.0.0.1:1080')
+    expect(save).toHaveBeenCalledOnce()
+    expect((output.parts[0] as TextPart).text).toContain('proxy set to')
+  })
 })
