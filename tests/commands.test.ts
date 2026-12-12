@@ -1,7 +1,7 @@
-import { describe, it, expect, vi } from 'vitest'
-import { createChatMessageHandler, createCommandHandler } from '../src/commands.js'
+import { describe, it, expect, vi, beforeEach, afterEach } from 'vitest'
+import { createChatMessageHandler, createCommandExecuteBeforeHandler, createCommandDedup } from '../src/commands.js'
 import type { TorConfig } from '../src/config.js'
-import type { ChatMessageInput, ChatMessageOutput, TextPart } from '../src/commands.js'
+import type { UserMessage, TextPart, Part } from '@opencode-ai/sdk'
 
 function makeConfig(overrides: Partial<TorConfig> = {}): TorConfig {
   return {
@@ -11,17 +11,8 @@ function makeConfig(overrides: Partial<TorConfig> = {}): TorConfig {
   }
 }
 
-function makeEvent(content: string): { event: { type: string; data?: unknown } } {
+function makeUserMessage(content: string): UserMessage {
   return {
-    event: {
-      type: 'chat.message',
-      data: { message: { content, role: 'user' } },
-    },
-  }
-}
-
-function makeChatInput(content: string): { input: ChatMessageInput; output: ChatMessageOutput } {
-  const message: UserMessage = {
     id: 'msg-1',
     sessionID: 'sess-1',
     role: 'user',
@@ -32,211 +23,67 @@ function makeChatInput(content: string): { input: ChatMessageInput; output: Chat
     system: '',
     tools: {},
   }
-  const parts: TextPart[] = [
-    {
-      id: 'part-1',
-      sessionID: 'sess-1',
-      messageID: 'msg-1',
-      type: 'text',
-      text: content,
-    },
-  ]
+}
+
+function makeTextPart(text: string, overrides: Partial<TextPart> = {}): TextPart {
   return {
-    input: { sessionID: 'sess-1' },
-    output: { message, parts },
+    id: 'part-1',
+    sessionID: 'sess-1',
+    messageID: 'msg-1',
+    type: 'text',
+    text,
+    ...overrides,
   }
 }
 
-describe('createCommandHandler', () => {
-  it('ignores non-chat events', async () => {
-    const config = makeConfig()
-    const save = vi.fn()
-    const handler = createCommandHandler(config, save)
-
-    await handler({ event: { type: 'other.event' } })
-
-    expect(save).not.toHaveBeenCalled()
-  })
-
-  it('ignores chat messages without @tor prefix', async () => {
-    const config = makeConfig()
-    const save = vi.fn()
-    const handler = createCommandHandler(config, save)
-
-    await handler(makeEvent('hello world'))
-
-    expect(save).not.toHaveBeenCalled()
-  })
-
-  it('does not treat @torch or @torrent as @tor commands', async () => {
-    const config = makeConfig()
-    const save = vi.fn()
-    const handler = createCommandHandler(config, save)
-    const logSpy = vi.spyOn(console, 'log').mockImplementation(() => {})
-
-    await handler(makeEvent('@torch search'))
-    await handler(makeEvent('@torrent download'))
-
-    expect(save).not.toHaveBeenCalled()
-    expect(logSpy).not.toHaveBeenCalled()
-
-    logSpy.mockRestore()
-  })
-
-  it('handles @tor on', async () => {
-    const config = makeConfig()
-    const save = vi.fn()
-    const handler = createCommandHandler(config, save)
-
-    await handler(makeEvent('@tor on'))
-
-    expect(config.enabled).toBe(true)
-    expect(save).toHaveBeenCalledOnce()
-  })
-
-  it('handles @tor off', async () => {
-    const config = makeConfig({ enabled: true })
-    const save = vi.fn()
-    const handler = createCommandHandler(config, save)
-
-    await handler(makeEvent('@tor off'))
-
-    expect(config.enabled).toBe(false)
-    expect(save).toHaveBeenCalledOnce()
-  })
-
-  it('shows usage for unknown subcommands', async () => {
-    const config = makeConfig()
-    const save = vi.fn()
-    const handler = createCommandHandler(config, save)
-    const logSpy = vi.spyOn(console, 'log').mockImplementation(() => {})
-
-    await handler(makeEvent('@tor unknown'))
-
-    expect(save).not.toHaveBeenCalled()
-    expect(logSpy).toHaveBeenCalled()
-
-    logSpy.mockRestore()
-  })
-
-  it('reports proxy as reachable for @tor test', async () => {
-    const config = makeConfig()
-    const save = vi.fn()
-    const handler = createCommandHandler(config, save, { checkProxy: async () => true })
-    const logSpy = vi.spyOn(console, 'log').mockImplementation(() => {})
-
-    await handler(makeEvent('@tor test'))
-
-    expect(save).not.toHaveBeenCalled()
-    expect(logSpy).toHaveBeenCalledTimes(1)
-    expect(logSpy.mock.calls[0]?.[0]).toContain('reachable')
-
-    logSpy.mockRestore()
-  })
-
-  it('reports proxy as unreachable for @tor test', async () => {
-    const config = makeConfig()
-    const save = vi.fn()
-    const handler = createCommandHandler(config, save, { checkProxy: async () => false })
-    const logSpy = vi.spyOn(console, 'log').mockImplementation(() => {})
-
-    await handler(makeEvent('@tor test'))
-
-    expect(save).not.toHaveBeenCalled()
-    expect(logSpy).toHaveBeenCalledTimes(1)
-    expect(logSpy.mock.calls[0]?.[0]).toContain('unreachable')
-
-    logSpy.mockRestore()
-  })
-
-  it('verifies Tor routing when direct and proxied IPs differ', async () => {
-    const config = makeConfig()
-    const save = vi.fn()
-    const originalFetch = vi.fn(async (): Promise<Response> => new Response('9.8.7.6\n'))
-    const torFetch = vi.fn(async (): Promise<Response> => new Response('1.2.3.4\n'))
-    vi.stubGlobal('fetch', torFetch)
-    const handler = createCommandHandler(config, save, { originalFetch })
-    const logSpy = vi.spyOn(console, 'log').mockImplementation(() => {})
-
-    await handler(makeEvent('@tor verify'))
-
-    expect(save).not.toHaveBeenCalled()
-    expect(originalFetch).toHaveBeenCalledTimes(1)
-    expect(torFetch).toHaveBeenCalledTimes(1)
-    expect(logSpy.mock.calls.map((call) => call[0])).toContain('[tor] verify OK: traffic is routing through the proxy')
-
-    logSpy.mockRestore()
-    vi.unstubAllGlobals()
-  })
-
-  it('warns when proxied IP matches direct IP', async () => {
-    const config = makeConfig()
-    const save = vi.fn()
-    const originalFetch = vi.fn(async (): Promise<Response> => new Response('9.8.7.6\n'))
-    const torFetch = vi.fn(async (): Promise<Response> => new Response('9.8.7.6\n'))
-    vi.stubGlobal('fetch', torFetch)
-    const handler = createCommandHandler(config, save, { originalFetch })
-    const logSpy = vi.spyOn(console, 'log').mockImplementation(() => {})
-
-    await handler(makeEvent('@tor verify'))
-
-    expect(logSpy.mock.calls.map((call) => call[0])).toContain('[tor] verify warning: proxied IP matches direct IP — traffic may not be going through Tor')
-
-    logSpy.mockRestore()
-    vi.unstubAllGlobals()
-  })
-
-  it('reports verify failure when both IP checks fail', async () => {
-    const config = makeConfig()
-    const save = vi.fn()
-    const originalFetch = vi.fn(async (): Promise<Response> => new Response('', { status: 500 }))
-    const torFetch = vi.fn(async (): Promise<Response> => new Response('', { status: 500 }))
-    vi.stubGlobal('fetch', torFetch)
-    const handler = createCommandHandler(config, save, { originalFetch })
-    const logSpy = vi.spyOn(console, 'log').mockImplementation(() => {})
-
-    await handler(makeEvent('@tor verify'))
-
-    expect(logSpy.mock.calls.map((call) => call[0])).toContain('[tor] verify failed: could not determine either IP address')
-
-    logSpy.mockRestore()
-    vi.unstubAllGlobals()
-  })
-})
+function makeChatInput(content: string): { input: { sessionID: string; messageID?: string }; output: { message: UserMessage; parts: Part[] } } {
+  return {
+    input: { sessionID: 'sess-1', messageID: 'msg-1' },
+    output: {
+      message: makeUserMessage(content),
+      parts: [makeTextPart(content)],
+    },
+  }
+}
 
 describe('createChatMessageHandler', () => {
+  let logSpy: ReturnType<typeof vi.spyOn>
+
+  beforeEach(() => {
+    logSpy = vi.spyOn(console, 'log').mockImplementation(() => {})
+  })
+
+  afterEach(() => {
+    logSpy.mockRestore()
+  })
+
   it('ignores messages that are not @tor commands', async () => {
     const config = makeConfig()
     const save = vi.fn()
     const handler = createChatMessageHandler(config, save)
-    const logSpy = vi.spyOn(console, 'log').mockImplementation(() => {})
     const { input, output } = makeChatInput('hello world')
 
     await handler(input, output)
 
     expect(save).not.toHaveBeenCalled()
     expect(logSpy).not.toHaveBeenCalled()
+    expect(output.parts).toHaveLength(1)
     expect(output.parts[0]?.ignored).toBeUndefined()
-
-    logSpy.mockRestore()
   })
 
   it('does not treat @torch or @torrent as @tor commands', async () => {
     const config = makeConfig()
     const save = vi.fn()
     const handler = createChatMessageHandler(config, save)
-    const logSpy = vi.spyOn(console, 'log').mockImplementation(() => {})
 
-    await handler(...Object.values(makeChatInput('@torch search')))
-    await handler(...Object.values(makeChatInput('@torrent download')))
+    await handler(...Object.values(makeChatInput('@torch search')) as [typeof makeChatInput extends (...args: infer A) => unknown ? A[0] : never, { message: UserMessage; parts: Part[] }])
+    await handler(...Object.values(makeChatInput('@torrent download')) as [Parameters<ReturnType<typeof createChatMessageHandler>>[0], Parameters<ReturnType<typeof createChatMessageHandler>>[1]])
 
     expect(save).not.toHaveBeenCalled()
     expect(logSpy).not.toHaveBeenCalled()
-
-    logSpy.mockRestore()
   })
 
-  it('handles @tor on and marks parts ignored', async () => {
+  it('handles @tor on, marks parts ignored, and appends a response part', async () => {
     const config = makeConfig()
     const save = vi.fn()
     const handler = createChatMessageHandler(config, save)
@@ -246,7 +93,9 @@ describe('createChatMessageHandler', () => {
 
     expect(config.enabled).toBe(true)
     expect(save).toHaveBeenCalledOnce()
-    expect(output.parts.every((part) => part.ignored)).toBe(true)
+    expect(output.parts[0]?.ignored).toBe(true)
+    expect(output.parts).toHaveLength(2)
+    expect((output.parts[1] as TextPart).text).toContain('enabled')
   })
 
   it('handles @tor off and marks parts ignored', async () => {
@@ -259,30 +108,26 @@ describe('createChatMessageHandler', () => {
 
     expect(config.enabled).toBe(false)
     expect(save).toHaveBeenCalledOnce()
-    expect(output.parts.every((part) => part.ignored)).toBe(true)
+    expect(output.parts[0]?.ignored).toBe(true)
   })
 
   it('shows status via chat.message hook', async () => {
     const config = makeConfig()
     const save = vi.fn()
     const handler = createChatMessageHandler(config, save)
-    const logSpy = vi.spyOn(console, 'log').mockImplementation(() => {})
 
     const { input, output } = makeChatInput('@tor status')
     await handler(input, output)
 
     expect(save).not.toHaveBeenCalled()
     expect(logSpy.mock.calls[0]?.[0]).toContain('disabled via')
-    expect(output.parts.every((part) => part.ignored)).toBe(true)
-
-    logSpy.mockRestore()
+    expect(output.parts[0]?.ignored).toBe(true)
   })
 
   it('reports proxy as reachable for @tor test via chat.message hook', async () => {
     const config = makeConfig()
     const save = vi.fn()
     const handler = createChatMessageHandler(config, save, { checkProxy: async () => true })
-    const logSpy = vi.spyOn(console, 'log').mockImplementation(() => {})
 
     const { input, output } = makeChatInput('@tor test')
     await handler(input, output)
@@ -290,31 +135,148 @@ describe('createChatMessageHandler', () => {
     expect(save).not.toHaveBeenCalled()
     expect(logSpy).toHaveBeenCalledTimes(1)
     expect(logSpy.mock.calls[0]?.[0]).toContain('reachable')
-    expect(output.parts.every((part) => part.ignored)).toBe(true)
-
-    logSpy.mockRestore()
+    expect(output.parts[0]?.ignored).toBe(true)
   })
 
   it('concatenates text from multiple parts to build the command', async () => {
     const config = makeConfig()
     const save = vi.fn()
     const handler = createChatMessageHandler(config, save)
-    const logSpy = vi.spyOn(console, 'log').mockImplementation(() => {})
 
     const { input, output } = makeChatInput('@tor ')
-    output.parts.push({
-      id: 'part-2',
-      sessionID: 'sess-1',
-      messageID: 'msg-1',
-      type: 'text',
-      text: 'status',
-    })
+    output.parts.push(makeTextPart('status', { id: 'part-2', messageID: 'msg-1' }))
 
     await handler(input, output)
 
     expect(logSpy.mock.calls[0]?.[0]).toContain('disabled via')
-    expect(output.parts.every((part) => part.ignored)).toBe(true)
+    expect(output.parts.slice(0, 2).every((part) => part.type !== 'text' || part.ignored)).toBe(true)
+  })
 
+  it('verifies Tor routing when direct and proxied IPs differ', async () => {
+    const config = makeConfig()
+    const save = vi.fn()
+    const originalFetch = vi.fn(async (): Promise<Response> => new Response('9.8.7.6\n'))
+    const proxiedFetch = vi.fn(async (): Promise<Response> => new Response('1.2.3.4\n'))
+    const handler = createChatMessageHandler(config, save, { originalFetch, proxiedFetch })
+
+    const { input, output } = makeChatInput('@tor verify')
+    await handler(input, output)
+
+    expect(save).not.toHaveBeenCalled()
+    expect(originalFetch).toHaveBeenCalledTimes(1)
+    expect(proxiedFetch).toHaveBeenCalledTimes(1)
+    expect(logSpy.mock.calls[0]?.[0]).toContain('verify OK: traffic is routing through the proxy')
+    expect((output.parts[1] as TextPart).text).toContain('verify OK')
+  })
+
+  it('warns when proxied IP matches direct IP', async () => {
+    const config = makeConfig()
+    const save = vi.fn()
+    const originalFetch = vi.fn(async (): Promise<Response> => new Response('9.8.7.6\n'))
+    const proxiedFetch = vi.fn(async (): Promise<Response> => new Response('9.8.7.6\n'))
+    const handler = createChatMessageHandler(config, save, { originalFetch, proxiedFetch })
+
+    const { input, output } = makeChatInput('@tor verify')
+    await handler(input, output)
+
+    expect(logSpy.mock.calls[0]?.[0]).toContain('verify warning: proxied IP matches direct IP')
+    expect((output.parts[1] as TextPart).text).toContain('verify warning')
+  })
+
+  it('reports verify failure when both IP checks fail', async () => {
+    const config = makeConfig()
+    const save = vi.fn()
+    const originalFetch = vi.fn(async (): Promise<Response> => new Response('', { status: 500 }))
+    const proxiedFetch = vi.fn(async (): Promise<Response> => new Response('', { status: 500 }))
+    const handler = createChatMessageHandler(config, save, { originalFetch, proxiedFetch })
+
+    const { input, output } = makeChatInput('@tor verify')
+    await handler(input, output)
+
+    expect(logSpy.mock.calls[0]?.[0]).toContain('verify failed: could not determine either IP address')
+    expect((output.parts[1] as TextPart).text).toContain('verify failed')
+  })
+})
+
+describe('createCommandExecuteBeforeHandler', () => {
+  let logSpy: ReturnType<typeof vi.spyOn>
+
+  beforeEach(() => {
+    logSpy = vi.spyOn(console, 'log').mockImplementation(() => {})
+  })
+
+  afterEach(() => {
     logSpy.mockRestore()
+  })
+
+  it('ignores non-tor commands', async () => {
+    const config = makeConfig()
+    const save = vi.fn()
+    const handler = createCommandExecuteBeforeHandler(config, save)
+    const output = { parts: [] as Part[] }
+
+    await handler({ command: 'other', sessionID: 'sess-1', arguments: '' }, output)
+
+    expect(save).not.toHaveBeenCalled()
+    expect(logSpy).not.toHaveBeenCalled()
+    expect(output.parts).toHaveLength(0)
+  })
+
+  it('handles @tor status as a command', async () => {
+    const config = makeConfig()
+    const save = vi.fn()
+    const handler = createCommandExecuteBeforeHandler(config, save)
+    const output = { parts: [] as Part[] }
+
+    await handler({ command: 'tor', sessionID: 'sess-1', arguments: 'status' }, output)
+
+    expect(save).not.toHaveBeenCalled()
+    expect(logSpy).toHaveBeenCalledTimes(1)
+    expect(String(logSpy.mock.calls[0]?.[0])).toContain('disabled via')
+    expect(output.parts).toHaveLength(1)
+    expect((output.parts[0] as TextPart).text).toContain('disabled via')
+  })
+
+  it('handles @tor on and off', async () => {
+    const config = makeConfig()
+    const save = vi.fn()
+    const handler = createCommandExecuteBeforeHandler(config, save)
+
+    await handler({ command: 'tor', sessionID: 'sess-1', arguments: 'on' }, { parts: [] })
+    expect(config.enabled).toBe(true)
+    expect(save).toHaveBeenCalledTimes(1)
+
+    await handler({ command: 'tor', sessionID: 'sess-1', arguments: 'off' }, { parts: [] })
+    expect(config.enabled).toBe(false)
+    expect(save).toHaveBeenCalledTimes(2)
+  })
+
+  it('shows usage for unknown subcommands', async () => {
+    const config = makeConfig()
+    const save = vi.fn()
+    const handler = createCommandExecuteBeforeHandler(config, save)
+    const output = { parts: [] as Part[] }
+
+    await handler({ command: 'tor', sessionID: 'sess-1', arguments: 'unknown' }, output)
+
+    expect(save).not.toHaveBeenCalled()
+    expect(logSpy).toHaveBeenCalled()
+    expect((output.parts[0] as TextPart).text).toContain('usage:')
+  })
+
+  it('deduplicates commands handled by the chat.message hook', async () => {
+    const config = makeConfig()
+    const save = vi.fn()
+    const dedup = createCommandDedup()
+    const chatHandler = createChatMessageHandler(config, save, { dedup })
+    const commandHandler = createCommandExecuteBeforeHandler(config, save, { dedup })
+
+    const { input, output } = makeChatInput('@tor status')
+    await chatHandler(input, output)
+    const chatLogCount = logSpy.mock.calls.length
+
+    await commandHandler({ command: 'tor', sessionID: 'sess-1', arguments: 'status' }, output)
+
+    expect(logSpy.mock.calls.length).toBe(chatLogCount)
   })
 })

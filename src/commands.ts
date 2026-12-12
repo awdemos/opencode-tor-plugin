@@ -1,51 +1,5 @@
 import { isProxyReachable, type TorConfig } from './config.js'
-
-interface ChatMessageEventData {
-  message?: {
-    content?: string
-    role?: string
-  }
-}
-
-export interface ChatMessageInput {
-  sessionID: string
-  agent?: string
-  model?: {
-    providerID: string
-    modelID: string
-  }
-  messageID?: string
-  variant?: string
-}
-
-export interface UserMessage {
-  role: 'user'
-  id: string
-  sessionID: string
-  time: { created: number }
-  summary?: { title?: string; body?: string; diffs: unknown[] }
-  agent: string
-  model: { providerID: string; modelID: string }
-  system?: string
-  tools?: Record<string, boolean>
-}
-
-export interface TextPart {
-  id: string
-  sessionID: string
-  messageID: string
-  type: 'text'
-  text: string
-  synthetic?: boolean
-  ignored?: boolean
-  time?: { start: number; end?: number }
-  metadata?: Record<string, unknown>
-}
-
-export interface ChatMessageOutput {
-  message: UserMessage
-  parts: Array<{ type: string; text?: string; ignored?: boolean } & Record<string, unknown>>
-}
+import type { Part, TextPart, UserMessage } from '@opencode-ai/sdk'
 
 const IP_ECHO_URL = 'https://icanhazip.com'
 
@@ -68,116 +22,11 @@ async function fetchIp(
   }
 }
 
-interface EventPayload {
-  event: {
-    type: string
-    data?: unknown
-  }
-}
-
 function isTorCommand(content: string): boolean {
   return /^@tor(?:\s+|$)/.test(content)
 }
 
-async function executeTorCommand(
-  config: TorConfig,
-  save: () => Promise<void>,
-  content: string,
-  options: { checkProxy?: (proxy: string) => Promise<boolean>; originalFetch?: typeof fetch } = {},
-): Promise<void> {
-  const checkProxy = options.checkProxy ?? isProxyReachable
-  const originalFetch = options.originalFetch ?? globalThis.fetch
-
-  const parts = content.split(/\s+/)
-  const subcommand = parts[1]
-
-  switch (subcommand) {
-    case 'on': {
-      config.enabled = true
-      await save()
-      console.log(`[tor] enabled. routing outbound HTTP(S) through ${config.proxy}`)
-      break
-    }
-    case 'off': {
-      config.enabled = false
-      await save()
-      console.log('[tor] disabled. outbound requests use direct routing')
-      break
-    }
-    case 'status': {
-      console.log(`[tor] ${config.enabled ? 'ENABLED' : 'disabled'} via ${config.proxy}`)
-      break
-    }
-    case 'proxy': {
-      if (parts[2]) {
-        config.proxy = parts[2]
-        await save()
-        console.log(`[tor] proxy set to ${config.proxy}`)
-      } else {
-        console.log(`[tor] current proxy: ${config.proxy}`)
-      }
-      break
-    }
-    case 'test': {
-      const reachable = await checkProxy(config.proxy)
-      if (reachable) {
-        console.log(`[tor] proxy ${config.proxy} is reachable`)
-      } else {
-        console.log(`[tor] proxy ${config.proxy} is unreachable — outbound requests will fall back to direct routing`)
-      }
-      break
-    }
-    case 'verify': {
-      const directIp = await fetchIp(originalFetch)
-      const proxiedIp = await fetchIp(globalThis.fetch)
-
-      if (!directIp && !proxiedIp) {
-        console.log('[tor] verify failed: could not determine either IP address')
-        break
-      }
-
-      console.log(`[tor] direct IP: ${directIp ?? 'unknown'}`)
-      console.log(`[tor]  proxied IP: ${proxiedIp ?? 'unknown'}`)
-
-      if (proxiedIp && proxiedIp !== directIp) {
-        console.log('[tor] verify OK: traffic is routing through the proxy')
-      } else if (proxiedIp) {
-        console.log('[tor] verify warning: proxied IP matches direct IP — traffic may not be going through Tor')
-      } else {
-        console.log('[tor] verify warning: could not fetch IP through proxy')
-      }
-      break
-    }
-    default: {
-      console.log('[tor] usage: @tor on | off | status | test | verify | proxy <socks5-url>')
-      console.log('[tor] example: @tor proxy socks5h://127.0.0.1:9050')
-    }
-  }
-}
-
-export interface CommandHandlerOptions {
-  checkProxy?: (proxy: string) => Promise<boolean>
-  originalFetch?: typeof fetch
-}
-
-export function createCommandHandler(
-  config: TorConfig,
-  save: () => Promise<void>,
-  options: CommandHandlerOptions = {},
-): (payload: EventPayload) => Promise<void> {
-  return async function handleTorCommand(payload: EventPayload) {
-    const { event } = payload
-    if (event.type !== 'chat.message') return
-
-    const data = event.data as ChatMessageEventData | undefined
-    const content = (data?.message?.content ?? '').trim()
-    if (!isTorCommand(content)) return
-
-    await executeTorCommand(config, save, content, options)
-  }
-}
-
-function extractTextFromParts(parts: ChatMessageOutput['parts']): string {
+function extractTextFromParts(parts: Part[]): string {
   let text = ''
   for (const part of parts) {
     if (part.type === 'text' && typeof part.text === 'string') {
@@ -187,20 +36,169 @@ function extractTextFromParts(parts: ChatMessageOutput['parts']): string {
   return text.trim()
 }
 
+export interface CommandHandlerOptions {
+  checkProxy?: (proxy: string) => Promise<boolean>
+  originalFetch?: typeof fetch
+  proxiedFetch?: typeof fetch
+  dedup?: CommandDedup
+}
+
+async function executeTorCommand(
+  config: TorConfig,
+  save: () => Promise<void>,
+  content: string,
+  options: CommandHandlerOptions = {},
+): Promise<string> {
+  const checkProxy = options.checkProxy ?? isProxyReachable
+  const originalFetch = options.originalFetch ?? globalThis.fetch
+  const proxiedFetch = options.proxiedFetch ?? globalThis.fetch
+
+  const tokens = content.split(/\s+/)
+  const subcommand = tokens[1]
+
+  switch (subcommand) {
+    case 'on': {
+      config.enabled = true
+      await save()
+      return `[tor] enabled. routing outbound HTTP(S) through ${config.proxy}`
+    }
+    case 'off': {
+      config.enabled = false
+      await save()
+      return '[tor] disabled. outbound requests use direct routing'
+    }
+    case 'status': {
+      return `[tor] ${config.enabled ? 'ENABLED' : 'disabled'} via ${config.proxy}`
+    }
+    case 'proxy': {
+      if (tokens[2]) {
+        config.proxy = tokens[2]
+        await save()
+        return `[tor] proxy set to ${config.proxy}`
+      }
+      return `[tor] current proxy: ${config.proxy}`
+    }
+    case 'test': {
+      const reachable = await checkProxy(config.proxy)
+      if (reachable) {
+        return `[tor] proxy ${config.proxy} is reachable`
+      }
+      return `[tor] proxy ${config.proxy} is unreachable — outbound requests will fall back to direct routing`
+    }
+    case 'verify': {
+      const directIp = await fetchIp(originalFetch)
+      const proxiedIp = await fetchIp(proxiedFetch)
+
+      const lines: string[] = [
+        `[tor] direct IP: ${directIp ?? 'unknown'}`,
+        `[tor]  proxied IP: ${proxiedIp ?? 'unknown'}`,
+      ]
+
+      if (!directIp && !proxiedIp) {
+        lines.push('[tor] verify failed: could not determine either IP address')
+      } else if (proxiedIp && proxiedIp !== directIp) {
+        lines.push('[tor] verify OK: traffic is routing through the proxy')
+      } else if (proxiedIp) {
+        lines.push('[tor] verify warning: proxied IP matches direct IP — traffic may not be going through Tor')
+      } else {
+        lines.push('[tor] verify warning: could not fetch IP through proxy')
+      }
+
+      return lines.join('\n')
+    }
+    default: {
+      return [
+        '[tor] usage: @tor on | off | status | test | verify | proxy <socks5-url>',
+        '[tor] example: @tor proxy socks5h://127.0.0.1:9050',
+      ].join('\n')
+    }
+  }
+}
+
+type SessionKey = `${string}:${string}`
+const DEDUP_WINDOW_MS = 250
+
+export interface CommandDedup {
+  markHandled(sessionID: string, content: string): void
+  wasHandledRecently(sessionID: string, content: string): boolean
+}
+
+export function createCommandDedup(): CommandDedup {
+  const handledCommands = new Map<SessionKey, string>()
+
+  function markHandled(sessionID: string, content: string): void {
+    const key: SessionKey = `${sessionID}:${content}`
+    handledCommands.set(key, content)
+    setTimeout(() => handledCommands.delete(key), DEDUP_WINDOW_MS)
+  }
+
+  function wasHandledRecently(sessionID: string, content: string): boolean {
+    return handledCommands.has(`${sessionID}:${content}`)
+  }
+
+  return { markHandled, wasHandledRecently }
+}
+
+function makeTextPart(sessionID: string, messageID: string, text: string): TextPart {
+  return {
+    id: `tor-${Date.now()}-${Math.random().toString(36).slice(2, 8)}`,
+    sessionID,
+    messageID,
+    type: 'text',
+    text,
+  }
+}
+
 export function createChatMessageHandler(
   config: TorConfig,
   save: () => Promise<void>,
   options: CommandHandlerOptions = {},
-): (input: ChatMessageInput, output: ChatMessageOutput) => Promise<void> {
-  return async function handleChatMessage(input: ChatMessageInput, output: ChatMessageOutput) {
+): (
+  input: { sessionID: string; agent?: string; model?: { providerID: string; modelID: string }; messageID?: string; variant?: string },
+  output: { message: UserMessage; parts: Part[] },
+) => Promise<void> {
+  const dedup = options.dedup ?? createCommandDedup()
+
+  return async function handleChatMessage(input, output) {
     const content = extractTextFromParts(output.parts)
     if (!isTorCommand(content)) return
 
-    await executeTorCommand(config, save, content, options)
+    const messageID = input.messageID ?? output.message.id ?? input.sessionID
+    const result = await executeTorCommand(config, save, content, options)
+    dedup.markHandled(input.sessionID, content)
+    console.log(result)
 
-    // Ignore the message parts so OpenCode skips normal prompt/command dispatch.
     for (const part of output.parts) {
-      part.ignored = true
+      if (part.type === 'text') {
+        part.ignored = true
+      }
     }
+
+    output.parts.push(makeTextPart(input.sessionID, messageID, result))
   }
 }
+
+export function createCommandExecuteBeforeHandler(
+  config: TorConfig,
+  save: () => Promise<void>,
+  options: CommandHandlerOptions = {},
+): (
+  input: { command: string; sessionID: string; arguments: string },
+  output: { parts: Part[] },
+) => Promise<void> {
+  const dedup = options.dedup ?? createCommandDedup()
+
+  return async function handleTorCommand(input, output) {
+    if (input.command !== 'tor') return
+
+    const content = `@tor ${input.arguments}`.trim()
+    if (dedup.wasHandledRecently(input.sessionID, content)) return
+
+    const result = await executeTorCommand(config, save, content, options)
+    console.log(result)
+
+    const messageID = input.sessionID
+    output.parts.push(makeTextPart(input.sessionID, messageID, result))
+  }
+}
+
